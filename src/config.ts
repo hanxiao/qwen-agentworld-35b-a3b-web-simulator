@@ -1,0 +1,31 @@
+// Central configuration. Reads an optional ./.env (no dependency) then exposes
+// typed constants used across the app.
+import { readFileSync, existsSync } from 'node:fs';
+
+// --- tiny .env loader (KEY=VALUE per line, # comments) ---------------------
+if (existsSync('.env')) {
+  for (const line of readFileSync('.env', 'utf8').split('\n')) {
+    const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/i);
+    if (m && m[1] && process.env[m[1]] === undefined) {
+      process.env[m[1]] = m[2]!.replace(/^["']|["']$/g, '');
+    }
+  }
+}
+
+export const LM_BASE_URL = process.env.LM_BASE_URL || 'http://127.0.0.1:1234/v1';
+export const MODEL = process.env.MODEL || 'qwen-agentworld-35b-a3b-oq4-mlx';
+export const PORT = Number(process.env.PORT || 3000);
+export const DB_PATH = process.env.DB_PATH || './world.db';
+
+// The model's knowledge cutoff — anchors the simulated web to a believable era.
+export const KNOWLEDGE_CUTOFF = 'October 2024';
+
+// Bump to mint a fresh universe; old pages remain under the old epoch key.
+export const WORLD_EPOCH = process.env.WORLD_EPOCH || 'v1';
+
+// Token budgets. Pages need headroom for a full styled HTML document.
+export const PAGE_MAX_TOKENS = Number(process.env.PAGE_MAX_TOKENS || 6000);
+export const SERP_MAX_TOKENS = Number(process.env.SERP_MAX_TOKENS || 2400);
+
+// Hard ceiling on a single generation before we give up.
+export const GEN_TIMEOUT_MS = Number(process.env.GEN_TIMEOUT_MS || 240_000);

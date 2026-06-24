@@ -1,0 +1,21 @@
+{
+  "name": "llm-as-internet",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "A fully simulated, browseable internet generated on the fly by a local LLM. Search results, every page you click, and every link inside those pages are hallucinated by the model in real time. Extends jina-ai/node-serp (LLM-as-SERP) into LLM-as-Internet.",
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "start": "tsx src/server.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "fastify": "^5.8.5",
+    "node-html-parser": "^7.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^25.9.3",
+    "tsx": "^4.22.4",
+    "typescript": "^6.0.3"
+  }
+}
