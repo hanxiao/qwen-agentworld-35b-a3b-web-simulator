@@ -20,6 +20,10 @@ db.exec(`
     html       TEXT NOT NULL,
     created_at INTEGER NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
 `);
 
 export interface PageRecord { key: string; real_url: string; title: string | null; html: string; created_at: number; }
@@ -43,3 +47,9 @@ export function putSerp(key: string, query: string, html: string): void {
 export function worldStats(): { pages: number; serps: number } {
   return { pages: (countPages.get() as any).n, serps: (countSerps.get() as any).n };
 }
+
+// ---- generic settings key/value (backs src/settings.ts) -------------------
+const selSetting = db.prepare('SELECT value FROM settings WHERE key = ?');
+const insSetting = db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)');
+export function getSetting(key: string): string | undefined { return (selSetting.get(key) as any)?.value; }
+export function setSetting(key: string, value: string): void { insSetting.run(key, value); }

@@ -2,15 +2,15 @@
 import Fastify from 'fastify';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
-import { PORT } from './config';
+import { PORT, PAGE_TOKENS_FAST, PAGE_TOKENS_THINK, SERP_TOKENS, GEN_TIMEOUT_FAST, GEN_TIMEOUT_THINK } from './config';
 import { canonicalizeUrl, pageKey, queryKey, seedFor } from './urlkey';
 import { getPage, putPage, getSerp, putSerp, worldStats } from './cache';
 import { streamChat, pingModel } from './llm';
+import { getSettings, updateSettings, defaultSettings } from './settings';
 import { serpMessages, pageMessages, parseSerp } from './prompts';
 import { rewriteHtml } from './rewrite';
 import { renderSerp as renderSerpHtml } from './serpview';
-import { renderHome, renderSerp, renderPage, renderErrorBody } from './chrome';
-import { PAGE_MAX_TOKENS, SERP_MAX_TOKENS, THINKING } from './config';
+import { renderHome, renderSerp, renderPage, renderErrorBody, renderSettings } from './chrome';
 
 const app = Fastify({ logger: false });
 
@@ -63,6 +63,22 @@ app.get('/raw', async (req, reply) => {
 
 // ---- health ---------------------------------------------------------------
 app.get('/health', async () => ({ model: await pingModel(), world: worldStats() }));
+
+// ---- settings (point the app at any OpenAI-compatible endpoint) ------------
+app.get('/settings', async (_req, reply) => {
+  reply.type('text/html').send(renderSettings(getSettings(), defaultSettings(), await pingModel()));
+});
+app.post('/settings', async (req, reply) => {
+  const b = (req.body || {}) as Record<string, unknown>;
+  const next = updateSettings({
+    baseUrl: typeof b.baseUrl === 'string' ? b.baseUrl : undefined,
+    model: typeof b.model === 'string' ? b.model : undefined,
+    apiKey: typeof b.apiKey === 'string' ? b.apiKey : undefined,
+    thinking: typeof b.thinking === 'boolean' ? b.thinking : undefined,
+  });
+  // Never echo the key back in clear text.
+  reply.send({ ok: true, settings: { ...next, apiKey: next.apiKey ? '••••••' : '' }, ping: await pingModel() });
+});
 
 // ---- SSE helper -----------------------------------------------------------
 function openSSE(reply: any) {
@@ -126,27 +142,38 @@ app.get('/stream/page', async (req, reply) => {
   const seed = seedFor(key);
   const built = pageMessages(canon, q.ctx ? String(q.ctx) : undefined, q.from ? String(q.from) : undefined, seed);
   const messages = built.messages;
-  const prefill = THINKING ? '' : built.prefill; // THINKING=on: let it reason then emit
+  const thinking = getSettings().thinking;
+  const prefill = thinking ? '' : built.prefill; // thinking: let it reason then emit
+  const maxTokens = thinking ? PAGE_TOKENS_THINK : PAGE_TOKENS_FAST;
+  const timeoutMs = thinking ? GEN_TIMEOUT_THINK : GEN_TIMEOUT_FAST;
   const temperature = 0.4 + (seed % 100) / 333; // stable, mild variety per URL
 
-  let content = '', reasoning = '', lastTick = 0;
+  let content = '', reasoning = '', lastTick = 0, finishReason = 'stop';
   const tick = (force = false) => {
     const now = Date.now();
     if (!force && now - lastTick < 220) return;
     lastTick = now;
     const phase = content ? `Receiving ${hostOf(canon)}…` : `Contacting ${hostOf(canon)}…`;
-    s.send('status', { message: phase, progress: progressFor(reasoning.length, content.length, PAGE_MAX_TOKENS * 3.2) });
+    s.send('status', { message: phase, progress: progressFor(reasoning.length, content.length, maxTokens * 3.2) });
   };
 
   s.send('status', { message: `Resolving ${hostOf(canon)}…`, progress: 3 });
   try {
-    for await (const d of streamChat({ messages, prefill, maxTokens: PAGE_MAX_TOKENS, seed, temperature, signal: ac.signal })) {
+    for await (const d of streamChat({ messages, prefill, maxTokens, seed, temperature, timeoutMs, signal: ac.signal })) {
       if (s.closed) return;
       if (d.kind === 'reasoning') { reasoning += d.text; tick(); }
+      else if (d.kind === 'finish') { finishReason = d.text; }
       else { content += d.text; s.send('chunk', { text: d.text }); tick(); }
     }
     if (!content.trim()) throw new Error('the server returned an empty page');
-    const { body, title } = rewriteHtml(content, canon); // throws if the output contains no HTML
+    const { body, title, outlinks } = rewriteHtml(content, canon); // throws if the output contains no HTML
+    // A page truncated at the END (common for rich pages at the token cap) still has its
+    // body + links and is re-serialized into valid HTML by the parser — keep it. But a page
+    // truncated inside <head>/<style> (the THINKING failure mode: reasoning ate the budget)
+    // reaches no body and has ZERO links — that's a dead end, so reject it (retryable, uncached).
+    if (outlinks.length === 0) {
+      throw new Error(`the page came back with no links (finish_reason=${finishReason}; likely truncated before the body) — retry${finishReason === 'length' ? ', or use fast mode (THINKING=off)' : ''}`);
+    }
     putPage(key, canon, title, body);
     s.send('status', { message: 'Rendering…', progress: 100 });
     s.send('done', { kind: 'page', url: canon, title });
@@ -193,13 +220,14 @@ app.get('/stream/search', async (req, reply) => {
   let content = '', reasoning = '', lastTick = 0;
   const tick = () => {
     const now = Date.now(); if (now - lastTick < 220) return; lastTick = now;
-    s.send('status', { message: content ? 'Ranking results…' : 'Searching the simulated web…', progress: progressFor(reasoning.length, content.length, SERP_MAX_TOKENS * 3.5) });
+    s.send('status', { message: content ? 'Ranking results…' : 'Searching the simulated web…', progress: progressFor(reasoning.length, content.length, SERP_TOKENS * 3.5) });
   };
   s.send('status', { message: 'Searching the simulated web…', progress: 4 });
   try {
-    for await (const d of streamChat({ messages, prefill, maxTokens: SERP_MAX_TOKENS, seed: seedFor(key), temperature: 0.7, signal: ac.signal })) {
+    for await (const d of streamChat({ messages, prefill, maxTokens: SERP_TOKENS, seed: seedFor(key), temperature: 0.7, timeoutMs: GEN_TIMEOUT_FAST, signal: ac.signal })) {
       if (s.closed) return;
       if (d.kind === 'reasoning') { reasoning += d.text; tick(); }
+      else if (d.kind === 'finish') { /* parseSerp tolerates truncation */ }
       else { content += d.text; s.send('chunk', { text: d.text }); tick(); }
     }
     const { results, related } = parseSerp(content);
@@ -219,7 +247,9 @@ app.get('/stream/search', async (req, reply) => {
 // ---- boot -----------------------------------------------------------------
 const server = await app.listen({ port: PORT, host: '0.0.0.0' });
 const status = await pingModel();
+const cfg = getSettings();
 console.log(`\n  🌐  LLM-as-Internet running at ${server}`);
-console.log(`      model:    ${status.ok ? 'ready' : 'NOT READY — ' + status.detail}`);
-console.log(`      thinking: ${THINKING ? 'ON (world-model reasoning; higher fidelity, slower)' : 'off (fast prefill mode — set THINKING=on for higher fidelity)'}`);
+console.log(`      endpoint: ${cfg.baseUrl}`);
+console.log(`      model:    ${cfg.model} — ${status.ok ? 'ready' : 'NOT READY: ' + status.detail}`);
+console.log(`      thinking: ${cfg.thinking ? 'ON (world-model reasoning; higher fidelity, slower)' : 'off (fast)'}  ·  change at ${server}/settings`);
 console.log(`      world:    ${JSON.stringify(worldStats())}\n`);

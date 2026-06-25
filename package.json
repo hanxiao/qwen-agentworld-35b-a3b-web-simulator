@@ -1,7 +1,7 @@
 {
-  "name": "llm-as-internet",
+  "name": "qwen-agentworld-35b-a3b-web-simulator",
   "version": "1.0.0",
-  "private": true,
+  "license": "MIT",
   "type": "module",
   "description": "A fully simulated, browseable internet generated on the fly by a local LLM. Search results, every page you click, and every link inside those pages are hallucinated by the model in real time. Extends jina-ai/node-serp (LLM-as-SERP) into LLM-as-Internet.",
   "scripts": {

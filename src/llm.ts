@@ -13,11 +13,14 @@
 //   4. It sometimes prefixes output with junk like "html: " — sanitized by callers.
 //   5. It is single-flight: concurrent requests step on each other, so every call
 //      is serialized through one mutex.
-import { LM_BASE_URL, MODEL, GEN_TIMEOUT_MS } from './config';
+import { GEN_TIMEOUT_FAST } from './config';
+import { getSettings } from './settings';
 
 export type Role = 'system' | 'user' | 'assistant';
 export interface ChatMessage { role: Role; content: string; }
-export type Delta = { kind: 'reasoning' | 'content'; text: string };
+// 'finish' carries the completion's finish_reason (e.g. 'stop' | 'length') as text,
+// emitted once when the stream ends — lets callers detect token-limit truncation.
+export type Delta = { kind: 'reasoning' | 'content' | 'finish'; text: string };
 
 // ---- single-flight mutex: only one generation talks to the model at a time ----
 let tail: Promise<void> = Promise.resolve();
@@ -36,6 +39,7 @@ interface StreamOpts {
   seed?: number;
   temperature?: number;
   signal?: AbortSignal;
+  timeoutMs?: number;    // hard ceiling for this generation (defaults to the fast budget)
 }
 
 /**
@@ -45,10 +49,11 @@ interface StreamOpts {
  */
 export async function* streamChat(opts: StreamOpts): AsyncGenerator<Delta> {
   const release = await acquire();
+  const { baseUrl, model, apiKey } = getSettings();
   const ac = new AbortController();
   const onAbort = () => ac.abort();
   opts.signal?.addEventListener('abort', onAbort);
-  const timeout = setTimeout(() => ac.abort(), GEN_TIMEOUT_MS);
+  const timeout = setTimeout(() => ac.abort(), opts.timeoutMs ?? GEN_TIMEOUT_FAST);
   let emittedPrefill = false;
   try {
     // A non-empty prefill is appended as an assistant turn the model continues from
@@ -58,25 +63,26 @@ export async function* streamChat(opts: StreamOpts): AsyncGenerator<Delta> {
       ? [...opts.messages, { role: 'assistant', content: opts.prefill }]
       : opts.messages;
     const body = {
-      model: MODEL,
+      model,
       stream: true,
       max_tokens: opts.maxTokens,
       temperature: opts.temperature ?? 0.6,
       ...(opts.seed !== undefined ? { seed: opts.seed } : {}),
       messages: msgs,
     };
-    const res = await fetch(`${LM_BASE_URL}/chat/completions`, {
+    const res = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer lm-studio' },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
       body: JSON.stringify(body),
       signal: ac.signal,
     });
     if (!res.ok || !res.body) {
-      throw new Error(`LM Studio ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`);
+      throw new Error(`upstream ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`);
     }
 
     const decoder = new TextDecoder();
     let buf = '';
+    let finish = '';
     for await (const chunk of res.body as any as AsyncIterable<Uint8Array>) {
       buf += decoder.decode(chunk, { stream: true });
       let nl: number;
@@ -86,10 +92,12 @@ export async function* streamChat(opts: StreamOpts): AsyncGenerator<Delta> {
         buf = buf.slice(nl + 1);
         if (!line.startsWith('data:')) continue;
         const payload = line.slice(5).trim();
-        if (payload === '[DONE]') return;
+        if (payload === '[DONE]') { yield { kind: 'finish', text: finish || 'stop' }; return; }
         let json: any;
         try { json = JSON.parse(payload); } catch { continue; }
-        const delta = json?.choices?.[0]?.delta;
+        const choice = json?.choices?.[0];
+        if (choice?.finish_reason) finish = choice.finish_reason;
+        const delta = choice?.delta;
         if (!delta) continue;
         const r = delta.reasoning_content;
         if (typeof r === 'string' && r) yield { kind: 'reasoning', text: r };
@@ -100,6 +108,8 @@ export async function* streamChat(opts: StreamOpts): AsyncGenerator<Delta> {
         }
       }
     }
+    // stream ended without an explicit [DONE]
+    yield { kind: 'finish', text: finish || 'stop' };
   } finally {
     clearTimeout(timeout);
     opts.signal?.removeEventListener('abort', onAbort);
@@ -114,15 +124,21 @@ export async function chatText(opts: StreamOpts): Promise<string> {
   return out;
 }
 
-/** Is the model server reachable? */
+/** Is the configured endpoint reachable and is the model available? */
 export async function pingModel(): Promise<{ ok: boolean; detail: string }> {
+  const { baseUrl, model, apiKey } = getSettings();
   try {
-    const res = await fetch(`${LM_BASE_URL}/models`, { signal: AbortSignal.timeout(4000) });
-    if (!res.ok) return { ok: false, detail: `HTTP ${res.status}` };
-    const data: any = await res.json();
+    const res = await fetch(`${baseUrl}/models`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return { ok: false, detail: `HTTP ${res.status} from ${baseUrl}` };
+    const data: any = await res.json().catch(() => ({}));
     const ids: string[] = (data?.data || []).map((m: any) => m.id);
-    return { ok: ids.includes(MODEL), detail: ids.includes(MODEL) ? 'loaded' : `model not loaded; have: ${ids.join(', ')}` };
+    if (ids.length === 0) return { ok: true, detail: 'endpoint reachable' };
+    if (ids.includes(model)) return { ok: true, detail: 'loaded' };
+    return { ok: false, detail: `'${model}' not found; available: ${ids.slice(0, 6).join(', ')}${ids.length > 6 ? '…' : ''}` };
   } catch (e: any) {
-    return { ok: false, detail: e?.message || 'unreachable' };
+    return { ok: false, detail: `${e?.message || 'unreachable'} (${baseUrl})` };
   }
 }
