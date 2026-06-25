@@ -23,13 +23,16 @@ export function classifyUrl(url: string): string {
   return 'a typical content page for this site';
 }
 
-const SERP_SYSTEM = `You are the backend ranking + SERP service of a search engine that indexes a fully simulated, internally-consistent internet. Your knowledge cutoff is ${KNOWLEDGE_CUTOFF}.
+// Framed as the model's trained "Search World Model" role: simulate the response of the
+// `web_search` tool (numbered url/title/snippet results) on a self-consistent internet.
+// (qwen-agentworld was trained on exactly this tool; see arXiv:2606.24597 §D.3.)
+const SERP_SYSTEM = `You are a Search World Model. You simulate the execution of the \`web_search\` tool on a fully simulated, internally-consistent internet, and you predict the search engine's response — the next observation. Your knowledge cutoff is ${KNOWLEDGE_CUTOFF}.
 
 Return ONLY a JSON object, no prose, no markdown fences. Shape:
 {"results":[{"position":1,"title":"...","link":"https://...","domain":"...","snippet":"..."}, ...], "related":["...", "...", "..."]}
 
 Rules:
-- Return 9 organic results.
+- Return 9 organic results in realistic search-engine ranking order (authoritative/encyclopedic sources first, then news, community, niche).
 - Each "link" is a fully-formed absolute https URL with a realistic, specific path. Use authentic URL anatomy (real-looking slugs, ids, dates). NEVER use the words example/sample/placeholder/test/yoursite in a URL.
 - "domain" is the human brand name of the site (e.g. "Wikipedia", "The New York Times", "Reddit"), not the bare hostname.
 - Mix result types: an official site, an encyclopedia entry, news, a forum/community thread, a video, a how-to/blog, an academic or reference source, a product/listing where relevant.
@@ -40,15 +43,18 @@ export function serpMessages(query: string): { messages: ChatMessage[]; prefill:
   return {
     messages: [
       { role: 'system', content: SERP_SYSTEM },
-      { role: 'user', content: `Query: "${query}"` },
+      { role: 'user', content: `web_search(query="${query}")` },
     ],
     prefill: '{"results":[',
   };
 }
 
-const PAGE_SYSTEM = `You are the origin web server hosting the exact page at a given URL, on a fully simulated, internally-consistent internet. Your knowledge cutoff is ${KNOWLEDGE_CUTOFF}.
+// Framed as the model's trained "Web World Model" role: given the current page and a
+// navigation action, predict the next browser state and emit it as a full HTML document
+// (qwen-agentworld's Web/GUI domain predicts next-state AS HTML, then renders it; §2.3, Fig 14).
+const PAGE_SYSTEM = `You are a Web World Model. Given the current page and the agent's navigation action, you predict the next browser state on a fully simulated, internally-consistent internet, and emit that state as a complete HTML document. Your knowledge cutoff is ${KNOWLEDGE_CUTOFF}.
 
-Output ONLY one complete, self-contained HTML5 document for THIS exact URL. Your very first characters MUST be <!DOCTYPE html>. No markdown, no code fences, no commentary, no "html:" prefix.
+Output ONLY one complete, self-contained HTML5 document for the destination URL. Your very first characters MUST be <!DOCTYPE html>. No markdown, no code fences, no commentary, no "html:" prefix.
 
 Requirements:
 - Put ALL CSS inline in a single <style> in <head>. Make it look like a real, modern, professionally designed website appropriate to this specific domain and page type — proper header/nav, readable typography, a main content area, and a footer. Use a coherent color palette and spacing. Do NOT use external stylesheets or fonts.
@@ -64,15 +70,23 @@ export function pageMessages(
   seed: number,
 ): { messages: ChatMessage[]; prefill: string } {
   const genre = classifyUrl(url);
-  const arrival = ctx
-    ? `The visitor arrived by clicking a link labeled "${ctx}"${from ? ` on the page ${from}` : ''}. Make this page's topic and tone match what that link promised${from ? ', and if it is on the same domain keep the header/nav/footer consistent with the linking site' : ''}.`
-    : 'The visitor navigated here directly.';
+  // Express the navigation as an explicit action (the trained "action -> observation" turn).
+  const action = ctx ? `click(link="${ctx}")` : 'navigate(address bar)';
+  const coherence = ctx && from
+    ? `\nKeep this page consistent with the link that led here (labeled "${ctx}" on ${from}); if it is the same site, reuse that site's brand, header, nav, and footer.`
+    : '';
   return {
     messages: [
       { role: 'system', content: PAGE_SYSTEM },
       {
         role: 'user',
-        content: `URL: ${url}\nPage type: ${genre}\nWorld seed: ${seed} (always render this URL the same way).\n${arrival}\n\nRender the full HTML page that truly lives at this URL.`,
+        content:
+          `Current location: ${from || '(direct navigation)'}\n` +
+          `Action: ${action}\n` +
+          `Destination URL: ${url}\n` +
+          `Page type: ${genre}\n` +
+          `World seed: ${seed} (render this URL the same way every time).${coherence}\n\n` +
+          `Predict the full HTML of the page that loads at the destination URL.`,
       },
     ],
     prefill: '<!DOCTYPE html>\n<html lang="en">',

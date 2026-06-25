@@ -23,9 +23,18 @@ export const KNOWLEDGE_CUTOFF = 'October 2024';
 // Bump to mint a fresh universe; old pages remain under the old epoch key.
 export const WORLD_EPOCH = process.env.WORLD_EPOCH || 'v1';
 
-// Token budgets. Pages need headroom for a full styled HTML document.
-export const PAGE_MAX_TOKENS = Number(process.env.PAGE_MAX_TOKENS || 6000);
-export const SERP_MAX_TOKENS = Number(process.env.SERP_MAX_TOKENS || 2400);
+// Thinking mode. qwen-agentworld is a Language World Model (arXiv:2606.24597) whose
+// long chain-of-thought IS its next-state-prediction / simulation mechanism — SFT was
+// designed to put it in "thinking" mode, and suppressing it reverts to the weaker
+// non-thinking regime (lower factuality/consistency). We default OFF for a snappy
+// browse demo (the prefill kill-switch), but THINKING=on is the higher-fidelity mode:
+// the model reasons (streamed to the loading ticker) then emits the page; we keep only
+// the final content. It roughly doubles first-visit latency; revisits are cached either way.
+export const THINKING = /^(on|1|true|yes)$/i.test(process.env.THINKING || 'off');
+
+// Token budgets. With thinking on, leave headroom for the reasoning trace AND the page.
+export const PAGE_MAX_TOKENS = Number(process.env.PAGE_MAX_TOKENS || (THINKING ? 12000 : 6000));
+export const SERP_MAX_TOKENS = Number(process.env.SERP_MAX_TOKENS || (THINKING ? 6000 : 2400));
 
 // Hard ceiling on a single generation before we give up.
 export const GEN_TIMEOUT_MS = Number(process.env.GEN_TIMEOUT_MS || 240_000);

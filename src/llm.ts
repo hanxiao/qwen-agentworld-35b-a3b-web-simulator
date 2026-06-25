@@ -31,7 +31,7 @@ function acquire(): Promise<() => void> {
 
 interface StreamOpts {
   messages: ChatMessage[];
-  prefill: string;       // text the assistant is forced to continue from
+  prefill: string;       // text the assistant is forced to continue from; '' = let it think
   maxTokens: number;
   seed?: number;
   temperature?: number;
@@ -51,13 +51,19 @@ export async function* streamChat(opts: StreamOpts): AsyncGenerator<Delta> {
   const timeout = setTimeout(() => ac.abort(), GEN_TIMEOUT_MS);
   let emittedPrefill = false;
   try {
+    // A non-empty prefill is appended as an assistant turn the model continues from
+    // (the reasoning kill-switch). An empty prefill = no suppression: the model thinks
+    // first (reasoning_content) then emits the observation — the trained world-model idiom.
+    const msgs = opts.prefill
+      ? [...opts.messages, { role: 'assistant', content: opts.prefill }]
+      : opts.messages;
     const body = {
       model: MODEL,
       stream: true,
       max_tokens: opts.maxTokens,
       temperature: opts.temperature ?? 0.6,
       ...(opts.seed !== undefined ? { seed: opts.seed } : {}),
-      messages: [...opts.messages, { role: 'assistant', content: opts.prefill }],
+      messages: msgs,
     };
     const res = await fetch(`${LM_BASE_URL}/chat/completions`, {
       method: 'POST',

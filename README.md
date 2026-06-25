@@ -12,6 +12,22 @@ This is the spiritual sequel to [`jina-ai/node-serp`](https://github.com/jina-ai
 ("LLM-as-SERP", which generated just the results page with Gemini). Here the SERP, every
 page, and every outbound link are all generated locally — **LLM-as-SERP → LLM-as-Internet.**
 
+### Why this model, specifically
+
+`qwen-agentworld-35b-a3b-oq4-mlx` is not a chat model — it's a **Language World Model**
+([Qwen-AgentWorld, arXiv:2606.24597](https://arxiv.org/abs/2606.24597)) trained to predict
+environment dynamics `(state, action) → next observation` across 7 domains, two of which are
+**Web** and **Search**. So this app uses it close to its training distribution:
+
+- `/search` is framed as its trained **`web_search`** tool (the model learned to emit ranked,
+  realistically-ordered results with plausible URLs).
+- `/view` is framed as its trained **Web World Model** behavior: given the current page and a
+  navigation **action**, predict the next browser state **as an HTML document** — which is
+  literally how the paper renders its Web/GUI predictions.
+
+The model's chain-of-thought is its simulation mechanism (self-correction, consistency and
+anti-hallucination checks). See **Thinking mode** below for the fidelity/latency trade-off.
+
 ```
   search query ──▶ /search ──▶ [LLM] Google-style SERP
                                    │ click a result
@@ -39,6 +55,21 @@ Open http://localhost:3000, search for anything, and start clicking.
 
 Configuration is optional — copy `.env.example` to `.env` to point at a different
 endpoint/model/port, or to bump `WORLD_EPOCH` (which re-generates the whole internet).
+
+### Thinking mode (fidelity vs. speed)
+
+```bash
+THINKING=on npm run dev    # higher-fidelity, slower
+```
+
+By default (`THINKING=off`) we suppress the model's reasoning with an assistant-prefill so
+pages stream fast. But the paper shows the chain-of-thought *is* how the world model achieves
+factuality and cross-page consistency — SFT exists precisely to put it in "thinking" mode.
+With `THINKING=on`, **page generation** lets the model reason first (you'll see it drive the
+loading ticker) then emit the page, and we keep only the final HTML. It roughly **doubles
+first-visit latency** on local hardware; cached revisits are instant either way. Use it when
+coherence matters more than speed. (Search results always use the fast structured path — the
+JSON needs the prefill anchor to parse reliably and benefits little from reasoning.)
 
 ## How it works
 

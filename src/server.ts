@@ -10,7 +10,7 @@ import { serpMessages, pageMessages, parseSerp } from './prompts';
 import { rewriteHtml } from './rewrite';
 import { renderSerp as renderSerpHtml } from './serpview';
 import { renderHome, renderSerp, renderPage, renderErrorBody } from './chrome';
-import { PAGE_MAX_TOKENS, SERP_MAX_TOKENS } from './config';
+import { PAGE_MAX_TOKENS, SERP_MAX_TOKENS, THINKING } from './config';
 
 const app = Fastify({ logger: false });
 
@@ -124,7 +124,9 @@ app.get('/stream/page', async (req, reply) => {
   inflightPage.set(key, new Promise<void>((r) => (releaseGate = r)));
 
   const seed = seedFor(key);
-  const { messages, prefill } = pageMessages(canon, q.ctx ? String(q.ctx) : undefined, q.from ? String(q.from) : undefined, seed);
+  const built = pageMessages(canon, q.ctx ? String(q.ctx) : undefined, q.from ? String(q.from) : undefined, seed);
+  const messages = built.messages;
+  const prefill = THINKING ? '' : built.prefill; // THINKING=on: let it reason then emit
   const temperature = 0.4 + (seed % 100) / 333; // stable, mild variety per URL
 
   let content = '', reasoning = '', lastTick = 0;
@@ -182,7 +184,12 @@ app.get('/stream/search', async (req, reply) => {
   let releaseGate!: () => void;
   inflightSerp.set(key, new Promise<void>((r) => (releaseGate = r)));
 
-  const { messages, prefill } = serpMessages(query);
+  // SERP always uses the JSON prefill anchor: structured output needs it to parse
+  // reliably, and ranking/snippets benefit little from deep reasoning. (Thinking mode
+  // applies to page generation, where coherence matters and HTML is forgiving.)
+  const built = serpMessages(query);
+  const messages = built.messages;
+  const prefill = built.prefill;
   let content = '', reasoning = '', lastTick = 0;
   const tick = () => {
     const now = Date.now(); if (now - lastTick < 220) return; lastTick = now;
@@ -213,5 +220,6 @@ app.get('/stream/search', async (req, reply) => {
 const server = await app.listen({ port: PORT, host: '0.0.0.0' });
 const status = await pingModel();
 console.log(`\n  🌐  LLM-as-Internet running at ${server}`);
-console.log(`      model: ${status.ok ? 'ready' : 'NOT READY — ' + status.detail}`);
-console.log(`      world: ${JSON.stringify(worldStats())}\n`);
+console.log(`      model:    ${status.ok ? 'ready' : 'NOT READY — ' + status.detail}`);
+console.log(`      thinking: ${THINKING ? 'ON (world-model reasoning; higher fidelity, slower)' : 'off (fast prefill mode — set THINKING=on for higher fidelity)'}`);
+console.log(`      world:    ${JSON.stringify(worldStats())}\n`);
